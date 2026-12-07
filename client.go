@@ -42,7 +42,7 @@ const HeaderScaleSetMaxCapacity = "X-ScaleSetMaxCapacity"
 type Client struct {
 	systemInfoMu sync.RWMutex
 	adminTokenMu sync.RWMutex
-	refreshMu    sync.Mutex
+	refreshMu    ctxMutex
 
 	// admin session info
 	actionsServiceAdminToken actionsServiceAdminToken
@@ -1124,8 +1124,10 @@ func (c *Client) updateTokenIfNeeded(ctx context.Context) (actionsServiceAdminTo
 		return token, nil
 	}
 
-	c.refreshMu.Lock()
-	defer c.refreshMu.Unlock()
+	if err := c.refreshMu.lock(ctx); err != nil {
+		return actionsServiceAdminToken{}, fmt.Errorf("failed to wait for the token refresh: %w", err)
+	}
+	defer c.refreshMu.unlock()
 
 	if token, ok := c.actionsServiceAdminTokenSnapshot(); ok {
 		return token, nil
@@ -1235,3 +1237,25 @@ func extractCommitFromVersion(v string) string {
 	}
 	return v
 }
+
+// ctxMutex is a mutex whose waiters give up when their context ends. The zero
+// value is unlocked.
+type ctxMutex struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (m *ctxMutex) lock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.once.Do(func() { m.ch = make(chan struct{}, 1) })
+	select {
+	case m.ch <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *ctxMutex) unlock() { <-m.ch }

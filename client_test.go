@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1708,4 +1709,43 @@ func TestListRunnerScaleSets(t *testing.T) {
 	require.Len(t, got, 2)
 	assert.Equal(t, "alpha", got[0].Name)
 	assert.Equal(t, "beta", got[1].Name)
+}
+
+func TestTokenRefreshWaitKeepsCallerDeadline(t *testing.T) {
+	entered := make(chan struct{})
+	var once sync.Once
+	stalled := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // lets the server see the client leave
+		once.Do(func() { close(entered) })
+		<-r.Context().Done()
+	}
+	server := testserver.New(t, nil, testserver.WithActionsRegistrationTokenHandler(stalled))
+	client, err := newClient(
+		testSystemInfo,
+		server.ConfigURLForOrg("my-org"),
+		actionsAuth{token: "token"},
+		WithRetry(RetryConfig{Max: 0}),
+	)
+	require.NoError(t, err)
+
+	// The holder's refresh stalls at the server until its context ends.
+	holder, cancelHolder := context.WithTimeout(context.Background(), 10*time.Second)
+	done := make(chan struct{})
+	var holderErr error
+	go func() {
+		defer close(done)
+		_, holderErr = client.updateTokenIfNeeded(holder)
+	}()
+	defer func() { cancelHolder(); <-done }()
+	select {
+	case <-entered:
+	case <-done:
+		t.Fatalf("holder ended before reaching the server: %v", holderErr)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = client.updateTokenIfNeeded(ctx)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NoError(t, holder.Err(), "the waiter returned only after the holder ended")
 }
