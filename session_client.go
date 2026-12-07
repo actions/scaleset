@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -23,7 +22,7 @@ import (
 // It is safe for concurrent use by multiple goroutines.
 // Please do not forget to call Close when done to clean up the session.
 type MessageSessionClient struct {
-	refreshMu sync.Mutex
+	refreshMu ctxMutex
 	// inner client is the parent of the message session, allowing session refreshing
 	// use this client to create (and potentially refresh the session) requests.
 	innerClient *Client
@@ -79,8 +78,10 @@ func (c *MessageSessionClient) deleteMessageSession(ctx context.Context, runnerS
 // RefreshMessageSession refreshes a message session for the specified runner scale set.
 // This should be used when a MessageQueueTokenExpiredError is encountered.
 func (c *MessageSessionClient) refreshMessageSession(ctx context.Context, expiredSession RunnerScaleSetSession) error {
-	c.refreshMu.Lock()
-	defer c.refreshMu.Unlock()
+	if err := c.refreshMu.lock(ctx); err != nil {
+		return fmt.Errorf("failed to wait for the session refresh: %w", err)
+	}
+	defer c.refreshMu.unlock()
 
 	session := c.Session()
 	if session.SessionID != expiredSession.SessionID || session.MessageQueueAccessToken != expiredSession.MessageQueueAccessToken {
