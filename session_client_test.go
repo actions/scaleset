@@ -431,6 +431,43 @@ func TestGetMessageRefreshStartsANewPollWindow(t *testing.T) {
 	assert.Less(t, gap, 5*time.Second)
 }
 
+func TestRefreshWithoutStatisticsKeepsThePreviousOnes(t *testing.T) {
+	ctx := context.Background()
+	auth := actionsAuth{token: "token"}
+
+	var created, refreshed RunnerScaleSetSession
+	server := newActionsServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "sessions"):
+			newTestSessionRequestHandler(t, created)(w, r)
+		case strings.Contains(r.URL.Path, "/sessions/"):
+			newTestSessionRequestHandler(t, refreshed)(w, r)
+		case r.Header.Get("Authorization") == "Bearer "+refreshed.MessageQueueAccessToken:
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	created = server.testRunnerScaleSetSession()
+	created.Statistics = &RunnerScaleSetStatistic{TotalAssignedJobs: 2}
+	refreshed = created
+	refreshed.MessageQueueAccessToken = "refreshed"
+	refreshed.Statistics = nil
+
+	client, err := newClient(testSystemInfo, server.configURLForOrg("my-org"), auth)
+	require.NoError(t, err)
+
+	sessionClient, err := client.MessageSessionClient(ctx, 1, "my-org")
+	require.NoError(t, err)
+
+	_, err = sessionClient.GetMessage(ctx, 0, 10)
+	require.NoError(t, err)
+
+	session := sessionClient.Session()
+	assert.Equal(t, refreshed.MessageQueueAccessToken, session.MessageQueueAccessToken)
+	assert.Equal(t, created.Statistics, session.Statistics)
+}
+
 func TestClientForMessagePoll(t *testing.T) {
 	short := &http.Client{Timeout: 30 * time.Second, Transport: http.DefaultTransport}
 	lifted, ok := clientForMessagePoll(short).(*http.Client)

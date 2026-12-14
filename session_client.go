@@ -93,6 +93,10 @@ func (c *MessageSessionClient) refreshMessageSession(ctx context.Context, expire
 		return fmt.Errorf("failed to do the session request: %w", err)
 	}
 
+	if refreshedSession.Statistics == nil {
+		refreshedSession.Statistics = session.Statistics
+	}
+
 	c.session.Store(&refreshedSession)
 	return nil
 }
