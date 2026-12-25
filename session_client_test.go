@@ -1259,3 +1259,28 @@ func TestAcquireJobs(t *testing.T) {
 		assert.Empty(t, got)
 	})
 }
+
+func TestSessionRefreshWaitKeepsCallerDeadline(t *testing.T) {
+	entered := make(chan struct{})
+	signalEntered := sync.OnceFunc(func() { close(entered) })
+	_, session := newResponseTestClients(t, httpClientFunc(func(req *http.Request) (*http.Response, error) {
+		signalEntered()
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}))
+
+	// The holder's refresh stalls until its context ends.
+	holder, cancelHolder := context.WithTimeout(context.Background(), 10*time.Second)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = session.refreshMessageSession(holder, session.Session())
+	}()
+	defer func() { cancelHolder(); <-done }()
+	<-entered
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, session.refreshMessageSession(ctx, session.Session()), context.DeadlineExceeded)
+	assert.NoError(t, holder.Err(), "the waiter returned only after the holder ended")
+}
