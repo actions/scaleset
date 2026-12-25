@@ -16,8 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/golang-jwt/jwt/v4"
-	"github.com/hashicorp/go-retryablehttp"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 const (
@@ -69,15 +68,50 @@ type debugInfo struct {
 // DebugInfo returns a JSON string containing debug information about the client,
 // including whether a proxy or custom root CA is configured, and the current system info.
 // This method is intended for diagnostic and troubleshooting purposes.
+//
+// Proxy and root CA settings live on the HTTP client, which the caller may
+// supply, so both are reported as unknown (false) when that client does not
+// expose an *http.Transport.
+//
+// To report a proxy taken from the environment, each call evaluates the
+// transport's Proxy function for the GitHub config URL. A custom function
+// that does expensive work, such as a PAC lookup, runs every time.
 func (c *Client) DebugInfo() string {
 	info := debugInfo{
-		HasProxy:   c.proxyFunc != nil,
-		HasRootCA:  c.rootCAs != nil,
+		HasProxy:   c.hasProxy(),
+		HasRootCA:  c.hasRootCA(),
 		SystemInfo: c.userAgentString(),
 	}
 
 	b, _ := json.Marshal(info)
 	return string(b)
+}
+
+// hasProxy reports whether a request to the GitHub config URL would be routed
+// through a proxy. It evaluates the transport's proxy function rather than
+// looking for an explicit setting, so a proxy from the environment counts.
+func (c *Client) hasProxy() bool {
+	transport, ok := transportOf(c.httpClient)
+	if !ok || transport.Proxy == nil || c.config.configURL == nil {
+		return false
+	}
+
+	req, err := http.NewRequest(http.MethodGet, c.config.configURL.String(), nil)
+	if err != nil {
+		return false
+	}
+
+	proxyURL, err := transport.Proxy(req)
+
+	return err == nil && proxyURL != nil
+}
+
+// hasRootCA reports whether the HTTP client verifies servers against a custom
+// certificate pool rather than the host's trust store.
+func (c *Client) hasRootCA() bool {
+	tlsConfig, ok := tlsConfigFromClient(c.httpClient)
+
+	return ok && tlsConfig.RootCAs != nil
 }
 
 // GitHubAppAuth contains the GitHub App authentication credentials. All fields are required.
@@ -105,27 +139,29 @@ func (a *GitHubAppAuth) Validate() error {
 }
 
 type actionsAuth struct {
-	// app is the GitHub app credentials
-	app *GitHubAppAuth
-	// GitHub PAT
+	// token is a GitHub PAT (mutually exclusive with jwtProvider).
 	token string
+	// jwtProvider creates JWTs for GitHub App auth.
+	jwtProvider JWTProvider
+	// installationID is the GitHub App installation ID (used with jwtProvider).
+	installationID int64
 }
 
 // validate does the basic validation check, ensuring that
-// either GitHub App credentials or a personal access token is provided.
-// If GitHub App credentials are provided, it further validates the credentials.
+// either GitHub App credentials (a JWT provider with an installation ID)
+// or a personal access token is provided.
 //
 // This method does not validate the credentials against GitHub, so it does not
 // check if the credentials are correct or have the necessary permissions.
 func (a actionsAuth) validate() error {
-	if a.token == "" && a.app == nil {
+	if a.token == "" && a.jwtProvider == nil {
 		return fmt.Errorf("either GitHub App credentials or personal access token is required")
 	}
-	if a.token != "" && a.app != nil {
+	if a.token != "" && a.jwtProvider != nil {
 		return fmt.Errorf("cannot provide both GitHub App credentials and personal access token")
 	}
-	if a.app != nil {
-		return a.app.Validate()
+	if a.jwtProvider != nil && a.installationID == 0 {
+		return fmt.Errorf("app installation ID is required")
 	}
 	return nil
 }
@@ -164,11 +200,21 @@ type ClientWithGitHubAppConfig struct {
 
 // NewClientWithGitHubApp creates a new Client using GitHub App credentials.
 func NewClientWithGitHubApp(config ClientWithGitHubAppConfig, options ...HTTPOption) (*Client, error) {
+	if err := config.GitHubAppAuth.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid credentials: %w", err)
+	}
+
+	provider, err := newPEMJWTProvider(config.GitHubAppAuth.ClientID, config.GitHubAppAuth.PrivateKey)
+	if err != nil {
+		return nil, fmt.Errorf("invalid credentials: %w", err)
+	}
+
 	return newClient(
 		config.SystemInfo,
 		config.GitHubConfigURL,
 		actionsAuth{
-			app: &config.GitHubAppAuth,
+			jwtProvider:    provider,
+			installationID: config.GitHubAppAuth.InstallationID,
 		},
 		options...,
 	)
@@ -193,6 +239,35 @@ func NewClientWithPersonalAccessToken(config NewClientWithPersonalAccessTokenCon
 	)
 }
 
+// ClientWithJWTProviderConfig contains the configuration for creating a new Client
+// using a custom JWTProvider for GitHub App authentication.
+type ClientWithJWTProviderConfig struct {
+	GitHubConfigURL string
+	InstallationID  int64
+	SystemInfo      SystemInfo
+}
+
+// NewClientWithJWTProvider creates a new Client using a custom JWTProvider for GitHub App
+// authentication. This enables KMS-backed signing where private key material never
+// leaves the secure boundary.
+func NewClientWithJWTProvider(config ClientWithJWTProviderConfig, provider JWTProvider, options ...HTTPOption) (*Client, error) {
+	if provider == nil {
+		return nil, fmt.Errorf("JWT provider is required")
+	}
+	if config.InstallationID == 0 {
+		return nil, fmt.Errorf("installation ID is required")
+	}
+	return newClient(
+		config.SystemInfo,
+		config.GitHubConfigURL,
+		actionsAuth{
+			jwtProvider:    provider,
+			installationID: config.InstallationID,
+		},
+		options...,
+	)
+}
+
 func newClient(systemInfo SystemInfo, githubConfigURL string, creds actionsAuth, options ...HTTPOption) (*Client, error) {
 	config, err := parseGitHubConfigFromURL(githubConfigURL)
 	if err != nil {
@@ -203,18 +278,19 @@ func newClient(systemInfo SystemInfo, githubConfigURL string, creds actionsAuth,
 		return nil, fmt.Errorf("invalid credentials: %w", err)
 	}
 
-	httpClientOption := httpClientOption{
-		retryMax:     4,
-		retryWaitMax: 30 * time.Second,
+	opts := httpClientOption{
+		retry: DefaultRetryConfig(),
 	}
-	httpClientOption.defaults()
+	// Options are applied before defaults so that defaults only fill in what
+	// the caller left unset.
 	for _, option := range options {
-		option(&httpClientOption)
+		option(&opts)
 	}
+	opts.defaults()
 
 	commonClient := newCommonClient(
 		systemInfo,
-		httpClientOption,
+		opts,
 	)
 
 	ac := &Client{
@@ -374,12 +450,15 @@ func (c *Client) GetRunnerScaleSet(ctx context.Context, runnerGroupID int, runne
 	}
 
 	var runnerScaleSetList runnerScaleSetsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&runnerScaleSetList); err != nil {
+	if err := decodeJSONBody(resp.Body, &runnerScaleSetList); err != nil {
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to decode runner scale set list: %w", err))
 	}
 
 	switch runnerScaleSetList.Count {
 	case 1:
+		if len(runnerScaleSetList.RunnerScaleSets) == 0 {
+			return nil, newRequestResponseError(req, resp, errors.New("runner scale set list missing value"))
+		}
 		return &runnerScaleSetList.RunnerScaleSets[0], nil
 	case 0:
 		return nil, nil
@@ -408,9 +487,12 @@ func (c *Client) ListRunnerScaleSets(ctx context.Context, runnerGroupID int) ([]
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("unexpected status code: %d", resp.StatusCode))
 	}
 
-	var list runnerScaleSetsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+	var list *runnerScaleSetsResponse
+	if err := decodeJSONBody(resp.Body, &list); err != nil {
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to decode runner scale set list: %w", err))
+	}
+	if list == nil {
+		return nil, newRequestResponseError(req, resp, errors.New("runner scale set list is null"))
 	}
 
 	return list.RunnerScaleSets, nil
@@ -435,7 +517,7 @@ func (c *Client) GetRunnerScaleSetByID(ctx context.Context, runnerScaleSetID int
 	}
 
 	var runnerScaleSet *RunnerScaleSet
-	if err := json.NewDecoder(resp.Body).Decode(&runnerScaleSet); err != nil {
+	if err := decodeJSONBody(resp.Body, &runnerScaleSet); err != nil {
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to decode runner scale set: %w", err))
 	}
 	return runnerScaleSet, nil
@@ -459,12 +541,15 @@ func (c *Client) GetRunnerGroupByName(ctx context.Context, runnerGroup string) (
 	}
 
 	var runnerGroupList RunnerGroupList
-	if err := json.NewDecoder(resp.Body).Decode(&runnerGroupList); err != nil {
+	if err := decodeJSONBody(resp.Body, &runnerGroupList); err != nil {
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to decode runner group list: %w", err))
 	}
 
 	switch runnerGroupList.Count {
 	case 1:
+		if len(runnerGroupList.RunnerGroups) == 0 {
+			return nil, newRequestResponseError(req, resp, errors.New("runner group list missing value"))
+		}
 		return &runnerGroupList.RunnerGroups[0], nil
 	case 0:
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("no runner group found with name %q", runnerGroup))
@@ -551,12 +636,15 @@ func (c *Client) CreateRunnerScaleSet(ctx context.Context, runnerScaleSet *Runne
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("unexpected status code: %d", resp.StatusCode))
 	}
 
-	var createdRunnerScaleSet RunnerScaleSet
-	if err := json.NewDecoder(resp.Body).Decode(&createdRunnerScaleSet); err != nil {
+	var createdRunnerScaleSet *RunnerScaleSet
+	if err := decodeJSONBody(resp.Body, &createdRunnerScaleSet); err != nil {
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to decode created runner scale set: %w", err))
 	}
+	if createdRunnerScaleSet == nil {
+		return nil, newRequestResponseError(req, resp, errors.New("created runner scale set is null"))
+	}
 
-	return &createdRunnerScaleSet, nil
+	return createdRunnerScaleSet, nil
 }
 
 // UpdateRunnerScaleSet updates an existing runner scale set.
@@ -584,11 +672,14 @@ func (c *Client) UpdateRunnerScaleSet(ctx context.Context, runnerScaleSetID int,
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("unexpected status code: %d", resp.StatusCode))
 	}
 
-	var updatedRunnerScaleSet RunnerScaleSet
-	if err := json.NewDecoder(resp.Body).Decode(&updatedRunnerScaleSet); err != nil {
+	var updatedRunnerScaleSet *RunnerScaleSet
+	if err := decodeJSONBody(resp.Body, &updatedRunnerScaleSet); err != nil {
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to decode updated runner scale set: %w", err))
 	}
-	return &updatedRunnerScaleSet, nil
+	if updatedRunnerScaleSet == nil {
+		return nil, newRequestResponseError(req, resp, errors.New("updated runner scale set is null"))
+	}
+	return updatedRunnerScaleSet, nil
 }
 
 // DeleteRunnerScaleSet deletes a runner scale set by its ID.
@@ -614,7 +705,7 @@ func (c *Client) DeleteRunnerScaleSet(ctx context.Context, runnerScaleSetID int)
 
 func parseRunnerScaleSetMessageResponse(respBody io.Reader) (*RunnerScaleSetMessage, error) {
 	var messageResponse runnerScaleSetMessageResponse
-	if err := json.NewDecoder(respBody).Decode(&messageResponse); err != nil {
+	if err := decodeJSONBody(respBody, &messageResponse); err != nil {
 		return nil, fmt.Errorf("failed to decode runner scale set message response: %w", err)
 	}
 
@@ -682,18 +773,21 @@ func parseRunnerScaleSetMessageResponse(respBody io.Reader) (*RunnerScaleSetMess
 
 // MessageSessionClient creates a new MessageSessionClient for the specified runner scale set ID and owner.
 //
-// It exposes client options that could be overwritten, providing ability to specify different retry policies or TLS settings, proxy, etc.
+// It exposes client options that could be overwritten, providing ability to specify a different
+// retry policy, logger, or HTTP client than the one the parent Client uses. Options left
+// unspecified are inherited, including the parent's HTTP client and its connection pool.
 func (c *Client) MessageSessionClient(ctx context.Context, runnerScaleSetID int, owner string, options ...HTTPOption) (*MessageSessionClient, error) {
 	// Copy original options
-	httpClientOption := c.httpClientOption
+	opts := c.httpClientOption
 	// Apply overwrites
 	for _, option := range options {
-		option(&httpClientOption)
+		option(&opts)
 	}
+	opts.defaults()
 	// Instantiate a new common client
 	commonClient := newCommonClient(
 		c.SystemInfo(),
-		httpClientOption,
+		opts,
 	)
 
 	client := &MessageSessionClient{
@@ -736,8 +830,11 @@ func (c *Client) GenerateJitRunnerConfig(ctx context.Context, jitRunnerSetting *
 	}
 
 	var runnerJitConfig *RunnerScaleSetJitRunnerConfig
-	if err := json.NewDecoder(resp.Body).Decode(&runnerJitConfig); err != nil {
+	if err := decodeJSONBody(resp.Body, &runnerJitConfig); err != nil {
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to decode runner JIT config: %w", err))
+	}
+	if runnerJitConfig == nil {
+		return nil, newRequestResponseError(req, resp, errors.New("runner JIT config is null"))
 	}
 
 	return runnerJitConfig, nil
@@ -763,7 +860,7 @@ func (c *Client) GetRunner(ctx context.Context, runnerID int) (*RunnerReference,
 	}
 
 	var runnerReference *RunnerReference
-	if err := json.NewDecoder(resp.Body).Decode(&runnerReference); err != nil {
+	if err := decodeJSONBody(resp.Body, &runnerReference); err != nil {
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to decode runner reference: %w", err))
 	}
 
@@ -789,17 +886,23 @@ func (c *Client) GetRunnerByName(ctx context.Context, runnerName string) (*Runne
 	}
 
 	var runnerList *RunnerReferenceList
-	if err := json.NewDecoder(resp.Body).Decode(&runnerList); err != nil {
+	if err := decodeJSONBody(resp.Body, &runnerList); err != nil {
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to decode runner reference list: %w", err))
+	}
+	if runnerList == nil {
+		return nil, newRequestResponseError(req, resp, errors.New("runner reference list is null"))
 	}
 
 	switch runnerList.Count {
 	case 1:
+		if len(runnerList.RunnerReferences) == 0 {
+			return nil, newRequestResponseError(req, resp, errors.New("runner reference list missing value"))
+		}
 		return &runnerList.RunnerReferences[0], nil
 	case 0:
 		return nil, nil
 	default:
-		return nil, fmt.Errorf("multiple runners found with name %q", runnerName)
+		return nil, newRequestResponseError(req, resp, fmt.Errorf("multiple runners found with name %q", runnerName))
 	}
 }
 
@@ -847,7 +950,7 @@ func (c *Client) getRunnerRegistrationToken(ctx context.Context) (*registrationT
 	if c.creds.token != "" {
 		bearerToken = fmt.Sprintf("Bearer %v", c.creds.token)
 	} else {
-		accessToken, err := c.fetchAccessToken(ctx, c.creds.app)
+		accessToken, err := c.fetchAccessToken(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch access token: %w", err)
 		}
@@ -858,7 +961,7 @@ func (c *Client) getRunnerRegistrationToken(ctx context.Context) (*registrationT
 	req.Header.Set("Content-Type", "application/vnd.github.v3+json")
 	req.Header.Set("Authorization", bearerToken)
 
-	c.logger.Info("getting runner registration token", "registrationTokenURL", req.URL.String())
+	c.logger.Info("getting runner registration token", "registrationTokenURL", redactedURL(req.URL))
 
 	resp, err := c.do(req)
 	if err != nil {
@@ -871,8 +974,11 @@ func (c *Client) getRunnerRegistrationToken(ctx context.Context) (*registrationT
 	}
 
 	var registrationToken *registrationToken
-	if err := json.NewDecoder(resp.Body).Decode(&registrationToken); err != nil {
+	if err := decodeJSONBody(resp.Body, &registrationToken); err != nil {
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to decode runner registration token: %w", err))
+	}
+	if registrationToken == nil || registrationToken.Token == nil || *registrationToken.Token == "" {
+		return nil, newRequestResponseError(req, resp, errors.New("runner registration token missing token"))
 	}
 
 	return registrationToken, nil
@@ -884,13 +990,13 @@ type accessToken struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-func (c *Client) fetchAccessToken(ctx context.Context, creds *GitHubAppAuth) (*accessToken, error) {
-	accessTokenJWT, err := createJWTForGitHubApp(creds)
+func (c *Client) fetchAccessToken(ctx context.Context) (*accessToken, error) {
+	accessTokenJWT, err := c.creds.jwtProvider.Token(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create JWT for GitHub app: %w", err)
+		return nil, fmt.Errorf("failed to get JWT for GitHub App auth: %w", err)
 	}
 
-	path := fmt.Sprintf("/app/installations/%v/access_tokens", creds.InstallationID)
+	path := fmt.Sprintf("/app/installations/%v/access_tokens", c.creds.installationID)
 	req, err := c.newGitHubAPIRequest(ctx, http.MethodPost, path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create new GitHub API request: %w", err)
@@ -899,7 +1005,7 @@ func (c *Client) fetchAccessToken(ctx context.Context, creds *GitHubAppAuth) (*a
 	req.Header.Set("Content-Type", "application/vnd.github+json")
 	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", accessTokenJWT))
 
-	c.logger.Info("getting access token for GitHub App auth", "accessTokenURL", req.URL.String())
+	c.logger.Info("getting access token for GitHub App auth", "accessTokenURL", redactedURL(req.URL))
 
 	resp, err := c.do(req)
 	if err != nil {
@@ -913,8 +1019,11 @@ func (c *Client) fetchAccessToken(ctx context.Context, creds *GitHubAppAuth) (*a
 
 	// Format: https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app
 	var accessToken accessToken
-	if err := json.NewDecoder(resp.Body).Decode(&accessToken); err != nil {
+	if err := decodeJSONBody(resp.Body, &accessToken); err != nil {
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to decode access token for GitHub App auth: %w", err))
+	}
+	if accessToken.Token == "" {
+		return nil, newRequestResponseError(req, resp, errors.New("GitHub App access token missing token"))
 	}
 	return &accessToken, nil
 }
@@ -922,6 +1031,7 @@ func (c *Client) fetchAccessToken(ctx context.Context, creds *GitHubAppAuth) (*a
 type actionsServiceAdminConnection struct {
 	ActionsServiceURL *string `json:"url,omitempty"`
 	AdminToken        *string `json:"token,omitempty"`
+	expiresAt         time.Time
 }
 
 func (c *Client) getActionsServiceAdminConnection(ctx context.Context, rt *registrationToken) (*actionsServiceAdminConnection, error) {
@@ -951,7 +1061,7 @@ func (c *Client) getActionsServiceAdminConnection(ctx context.Context, rt *regis
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", fmt.Sprintf("RemoteAuth %s", *rt.Token))
 
-	c.logger.Info("getting Actions tenant URL and JWT", "registrationURL", req.URL.String())
+	c.logger.Info("getting Actions tenant URL and JWT", "registrationURL", redactedURL(req.URL))
 
 	adminConnection, err := c.getActionsServiceAdminConnectionRequest(req)
 	if err != nil {
@@ -962,26 +1072,10 @@ func (c *Client) getActionsServiceAdminConnection(ctx context.Context, rt *regis
 }
 
 func (c *Client) getActionsServiceAdminConnectionRequest(req *http.Request) (*actionsServiceAdminConnection, error) {
-	retryableClient, err := c.newRetryableHTTPClient()
-	if err != nil {
-		return nil, fmt.Errorf("failed to create retryable HTTP client: %w", err)
-	}
-
-	retryableClient.CheckRetry = func(ctx context.Context, resp *http.Response, err error) (bool, error) {
-		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
-			// Retry on 401 Unauthorized and 403 Forbidden
-			return true, nil
-		}
-
-		return retryablehttp.DefaultRetryPolicy(ctx, resp, err)
-	}
-	// Adding custom error handler to also return response in case of error
-	retryableClient.ErrorHandler = func(resp *http.Response, err error, numTries int) (*http.Response, error) {
-		return resp, err
-	}
-	httpClient := retryableClient.StandardClient()
-
-	resp, err := sendRequest(httpClient, req)
+	// A freshly minted registration token is not always usable immediately, so
+	// this request alone also retries 401 and 403. The override applies to this
+	// request only and leaves the client's own policy untouched.
+	resp, err := c.do(req, retryOnStatus(http.StatusUnauthorized, http.StatusForbidden))
 	if err != nil {
 		return nil, fmt.Errorf("failed to issue the request: %w", err)
 	}
@@ -992,15 +1086,20 @@ func (c *Client) getActionsServiceAdminConnectionRequest(req *http.Request) (*ac
 	}
 
 	var actionsServiceAdminConnection actionsServiceAdminConnection
-	if err := json.NewDecoder(resp.Body).Decode(&actionsServiceAdminConnection); err != nil {
+	if err := decodeJSONBody(resp.Body, &actionsServiceAdminConnection); err != nil {
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to decode actions service admin connection: %w", err))
 	}
 	if actionsServiceAdminConnection.ActionsServiceURL == nil || *actionsServiceAdminConnection.ActionsServiceURL == "" {
-		return nil, fmt.Errorf("actions service admin connection missing url")
+		return nil, newRequestResponseError(req, resp, errors.New("actions service admin connection missing url"))
 	}
 	if actionsServiceAdminConnection.AdminToken == nil || *actionsServiceAdminConnection.AdminToken == "" {
-		return nil, fmt.Errorf("actions service admin connection missing token")
+		return nil, newRequestResponseError(req, resp, errors.New("actions service admin connection missing token"))
 	}
+	expiresAt, err := actionsServiceAdminTokenExpiresAt(*actionsServiceAdminConnection.AdminToken)
+	if err != nil {
+		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to get admin token expire at: %w", err))
+	}
+	actionsServiceAdminConnection.expiresAt = expiresAt
 
 	return &actionsServiceAdminConnection, nil
 }
@@ -1024,30 +1123,6 @@ func createRegistrationTokenPath(config *gitHubConfig) (string, error) {
 	}
 }
 
-func createJWTForGitHubApp(appAuth *GitHubAppAuth) (string, error) {
-	// Encode as JWT
-	// See https://docs.github.com/en/developers/apps/building-github-apps/authenticating-with-github-apps#authenticating-as-a-github-app
-
-	// Going back in time a bit helps with clock skew.
-	issuedAt := time.Now().Add(-60 * time.Second)
-	// Max expiration date is 10 minutes.
-	expiresAt := issuedAt.Add(9 * time.Minute)
-	claims := &jwt.RegisteredClaims{
-		IssuedAt:  jwt.NewNumericDate(issuedAt),
-		ExpiresAt: jwt.NewNumericDate(expiresAt),
-		Issuer:    appAuth.ClientID,
-	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-
-	privateKey, err := jwt.ParseRSAPrivateKeyFromPEM([]byte(appAuth.PrivateKey))
-	if err != nil {
-		return "", fmt.Errorf("failed to parse RSA private key from PEM: %w", err)
-	}
-
-	return token.SignedString(privateKey)
-}
-
 // Returns slice of body without utf-8 byte order mark.
 // If BOM does not exist body is returned unchanged.
 func trimByteOrderMark(body []byte) []byte {
@@ -1064,6 +1139,9 @@ func actionsServiceAdminTokenExpiresAt(jwtToken string) (time.Time, error) {
 	}
 
 	if claims, ok := token.Claims.(*JwtClaims); ok {
+		if claims.ExpiresAt == nil {
+			return time.Time{}, errors.New("admin token missing expiration")
+		}
 		return claims.ExpiresAt.Time, nil
 	}
 
@@ -1082,12 +1160,8 @@ func (c *Client) updateTokenIfNeeded(ctx context.Context) (actionsServiceAdminTo
 		return token, nil
 	}
 
-	configURL := ""
-	if c.config.configURL != nil {
-		configURL = c.config.configURL.String()
-	}
 	if c.logger != nil {
-		c.logger.Info("refreshing token", "githubConfigUrl", configURL)
+		c.logger.Info("refreshing token", "githubConfigUrl", redactedURL(c.config.configURL))
 	}
 	rt, err := c.getRunnerRegistrationToken(ctx)
 	if err != nil {
@@ -1102,14 +1176,10 @@ func (c *Client) updateTokenIfNeeded(ctx context.Context) (actionsServiceAdminTo
 		return actionsServiceAdminToken{}, fmt.Errorf("failed to get actions service admin connection on refresh: missing url or token")
 	}
 
-	expiresAt, err := actionsServiceAdminTokenExpiresAt(*adminConnInfo.AdminToken)
-	if err != nil {
-		return actionsServiceAdminToken{}, fmt.Errorf("failed to get admin token expire at on refresh: %w", err)
-	}
 	token := actionsServiceAdminToken{
 		token:               *adminConnInfo.AdminToken,
 		authorizationHeader: "Bearer " + *adminConnInfo.AdminToken,
-		expiresAt:           expiresAt,
+		expiresAt:           adminConnInfo.expiresAt,
 		url:                 *adminConnInfo.ActionsServiceURL,
 	}
 

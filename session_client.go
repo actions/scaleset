@@ -88,18 +88,34 @@ func (c *MessageSessionClient) refreshMessageSession(ctx context.Context, expire
 	}
 
 	path := fmt.Sprintf("/%s/%d/sessions/%s", scaleSetEndpoint, c.scaleSetID, session.SessionID.String())
-	refreshedSession := &RunnerScaleSetSession{}
-	if err := c.doSessionRequest(ctx, http.MethodPatch, path, nil, http.StatusOK, refreshedSession); err != nil {
+	var refreshedSession RunnerScaleSetSession
+	if err := c.doSessionRequest(ctx, http.MethodPatch, path, nil, http.StatusOK, &refreshedSession); err != nil {
 		return fmt.Errorf("failed to do the session request: %w", err)
 	}
 
-	c.session.Store(refreshedSession)
+	if refreshedSession.Statistics == nil {
+		refreshedSession.Statistics = session.Statistics
+	}
+
+	c.session.Store(&refreshedSession)
 	return nil
 }
 
 // GetMessage fetches a message from the runner scale set message queue. If there are no messages available, it returns (nil, nil).
 // Unless a message is deleted after being processed (using DeleteMessage), it will be returned again in subsequent calls.
 // If the current session token is expired, it refreshes the session and tries one more time.
+//
+// Each poll attempt, reading the response included, waits at most
+// MessagePollTimeout. A failed attempt, including one that ran out of that
+// window, is retried under the client's RetryConfig, and each retry gets a
+// new window rather than what the earlier attempt left. The poll after a
+// token refresh gets a new window too, and the refresh itself is not part of
+// any window. RetryConfig.MaxElapsed additionally bounds each HTTP request,
+// including its retries; the poll after a token refresh gets a new budget.
+// Only ctx bounds the call as a whole. A retry policy set with
+// WithRequestRetry applies across attempts. A *http.Client with a shorter
+// timeout is copied for the poll and the copy's timeout is raised; the
+// supplied client is not modified.
 func (c *MessageSessionClient) GetMessage(ctx context.Context, lastMessageID int, maxCapacity int) (*RunnerScaleSetMessage, error) {
 	session := c.Session()
 	message, err := c.getMessage(
@@ -150,7 +166,11 @@ func (c *MessageSessionClient) getMessage(ctx context.Context, session RunnerSca
 	req.Header.Set("User-Agent", c.commonClient.userAgent)
 	req.Header.Set(HeaderScaleSetMaxCapacity, strconv.Itoa(maxCapacity))
 
-	resp, err := c.commonClient.do(req)
+	resp, err := c.commonClient.doWith(
+		clientForMessagePoll(c.commonClient.httpClient),
+		req,
+		withAttemptTimeout(MessagePollTimeout),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to issue the request: %w", err)
 	}
@@ -289,14 +309,14 @@ func (c *MessageSessionClient) acquireJobs(ctx context.Context, session RunnerSc
 	}
 
 	var result acquireJobsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := decodeJSONBody(resp.Body, &result); err != nil {
 		return nil, newRequestResponseError(req, resp, fmt.Errorf("failed to decode acquire jobs response: %w", err))
 	}
 
 	return result.Value, nil
 }
 
-func (c *MessageSessionClient) doSessionRequest(ctx context.Context, method, path string, requestData io.Reader, expectedResponseStatusCode int, responseUnmarshalTarget any) error {
+func (c *MessageSessionClient) doSessionRequest(ctx context.Context, method, path string, requestData io.Reader, expectedResponseStatusCode int, responseUnmarshalTarget *RunnerScaleSetSession) error {
 	req, err := c.innerClient.newActionsServiceRequest(ctx, method, path, requestData)
 	if err != nil {
 		return fmt.Errorf("failed to create new actions service request: %w", err)
@@ -317,9 +337,14 @@ func (c *MessageSessionClient) doSessionRequest(ctx context.Context, method, pat
 		return nil
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(responseUnmarshalTarget); err != nil {
+	var session *RunnerScaleSetSession
+	if err := decodeJSONBody(resp.Body, &session); err != nil {
 		return newRequestResponseError(req, resp, fmt.Errorf("failed to unmarshal response body: %w", err))
 	}
+	if session == nil {
+		return newRequestResponseError(req, resp, errors.New("message session is null"))
+	}
+	*responseUnmarshalTarget = *session
 
 	return nil
 }
