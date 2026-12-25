@@ -347,7 +347,7 @@ func TestWithRequestRetryKeepsPollTimeout(t *testing.T) {
 			}
 			return newStubResponse(req, http.StatusAccepted, ""), nil
 		}), fastRetry(0))
-		session := &MessageSessionClient{commonClient: client}
+		session := &MessageSessionClient{refreshMu: newCtxMutex(), commonClient: client}
 		session.session.Store(&RunnerScaleSetSession{MessageQueueURL: "https://actions.example/queue"})
 
 		var adjustments int

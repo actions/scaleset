@@ -43,7 +43,7 @@ const HeaderScaleSetMaxCapacity = "X-ScaleSetMaxCapacity"
 type Client struct {
 	systemInfoMu sync.RWMutex
 	adminTokenMu sync.RWMutex
-	refreshMu    sync.Mutex
+	refreshMu    *ctxMutex
 
 	// admin session info
 	actionsServiceAdminToken actionsServiceAdminToken
@@ -294,6 +294,7 @@ func newClient(systemInfo SystemInfo, githubConfigURL string, creds actionsAuth,
 	)
 
 	ac := &Client{
+		refreshMu:    newCtxMutex(),
 		creds:        creds,
 		config:       *config,
 		commonClient: *commonClient,
@@ -791,6 +792,7 @@ func (c *Client) MessageSessionClient(ctx context.Context, runnerScaleSetID int,
 	)
 
 	client := &MessageSessionClient{
+		refreshMu:    newCtxMutex(),
 		innerClient:  c,
 		commonClient: commonClient,
 		owner:        owner,
@@ -1153,8 +1155,10 @@ func (c *Client) updateTokenIfNeeded(ctx context.Context) (actionsServiceAdminTo
 		return token, nil
 	}
 
-	c.refreshMu.Lock()
-	defer c.refreshMu.Unlock()
+	if err := c.refreshMu.lock(ctx); err != nil {
+		return actionsServiceAdminToken{}, fmt.Errorf("failed to wait for the token refresh: %w", err)
+	}
+	defer c.refreshMu.unlock()
 
 	if token, ok := c.actionsServiceAdminTokenSnapshot(); ok {
 		return token, nil
@@ -1263,4 +1267,34 @@ func extractCommitFromVersion(v string) string {
 		return commit
 	}
 	return v
+}
+
+// ctxMutex is a mutex whose waiters give up when their context ends. Create it
+// with newCtxMutex.
+type ctxMutex struct {
+	ch chan struct{}
+}
+
+func newCtxMutex() *ctxMutex {
+	return &ctxMutex{ch: make(chan struct{}, 1)}
+}
+
+func (m *ctxMutex) lock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case m.ch <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *ctxMutex) unlock() {
+	select {
+	case <-m.ch:
+	default:
+		panic("ctx mutex: unlock of unlocked mutex")
+	}
 }

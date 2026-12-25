@@ -190,6 +190,7 @@ func TestGetMessageBoundsTheLongPoll(t *testing.T) {
 	})
 
 	sessionClient := &MessageSessionClient{
+		refreshMu: newCtxMutex(),
 		commonClient: newCommonClient(testSystemInfo, httpClientOption{
 			httpClient: stub,
 			retry:      RetryConfig{Max: 0},
@@ -233,6 +234,7 @@ func TestGetMessageRetriesAStalledBody(t *testing.T) {
 		})
 
 		sessionClient := &MessageSessionClient{
+			refreshMu: newCtxMutex(),
 			commonClient: newCommonClient(testSystemInfo, httpClientOption{
 				logger:     slog.New(slog.DiscardHandler),
 				httpClient: stub,
@@ -278,6 +280,7 @@ func TestGetMessageHonorsRetryAfterWhenTheBodyFails(t *testing.T) {
 		})
 
 		sessionClient := &MessageSessionClient{
+			refreshMu: newCtxMutex(),
 			commonClient: newCommonClient(testSystemInfo, httpClientOption{
 				logger:     slog.New(slog.DiscardHandler),
 				httpClient: stub,
@@ -317,6 +320,7 @@ func TestGetMessageRetriesAStuckPoll(t *testing.T) {
 		})
 
 		sessionClient := &MessageSessionClient{
+			refreshMu: newCtxMutex(),
 			commonClient: newCommonClient(testSystemInfo, httpClientOption{
 				logger:     slog.New(slog.DiscardHandler),
 				httpClient: stub,
@@ -1291,4 +1295,29 @@ func TestAcquireJobs(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, got)
 	})
+}
+
+func TestSessionRefreshWaitKeepsCallerDeadline(t *testing.T) {
+	entered := make(chan struct{})
+	signalEntered := sync.OnceFunc(func() { close(entered) })
+	_, session := newResponseTestClients(t, httpClientFunc(func(req *http.Request) (*http.Response, error) {
+		signalEntered()
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}))
+
+	// The holder's refresh stalls until its context ends.
+	holder, cancelHolder := context.WithTimeout(context.Background(), 10*time.Second)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = session.refreshMessageSession(holder, session.Session())
+	}()
+	defer func() { cancelHolder(); <-done }()
+	<-entered
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, session.refreshMessageSession(ctx, session.Session()), context.DeadlineExceeded)
+	assert.NoError(t, holder.Err(), "the waiter returned only after the holder ended")
 }
