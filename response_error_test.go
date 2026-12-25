@@ -47,6 +47,7 @@ func newResponseTestClients(t *testing.T, transport HTTPClient) (*Client, *Messa
 		expiresAt: time.Now().Add(time.Hour),
 	}
 	session := &MessageSessionClient{
+		refreshMu:    newCtxMutex(),
 		innerClient:  client,
 		commonClient: &client.commonClient,
 		scaleSetID:   1,

@@ -22,7 +22,7 @@ import (
 // It is safe for concurrent use by multiple goroutines.
 // Please do not forget to call Close when done to clean up the session.
 type MessageSessionClient struct {
-	refreshMu ctxMutex
+	refreshMu *ctxMutex
 	// inner client is the parent of the message session, allowing session refreshing
 	// use this client to create (and potentially refresh the session) requests.
 	innerClient *Client

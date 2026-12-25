@@ -42,7 +42,7 @@ const HeaderScaleSetMaxCapacity = "X-ScaleSetMaxCapacity"
 type Client struct {
 	systemInfoMu sync.RWMutex
 	adminTokenMu sync.RWMutex
-	refreshMu    ctxMutex
+	refreshMu    *ctxMutex
 
 	// admin session info
 	actionsServiceAdminToken actionsServiceAdminToken
@@ -293,6 +293,7 @@ func newClient(systemInfo SystemInfo, githubConfigURL string, creds actionsAuth,
 	)
 
 	ac := &Client{
+		refreshMu:    newCtxMutex(),
 		creds:        creds,
 		config:       *config,
 		commonClient: *commonClient,
@@ -762,6 +763,7 @@ func (c *Client) MessageSessionClient(ctx context.Context, runnerScaleSetID int,
 	)
 
 	client := &MessageSessionClient{
+		refreshMu:    newCtxMutex(),
 		innerClient:  c,
 		commonClient: commonClient,
 		owner:        owner,
@@ -1238,18 +1240,20 @@ func extractCommitFromVersion(v string) string {
 	return v
 }
 
-// ctxMutex is a mutex whose waiters give up when their context ends. The zero
-// value is unlocked.
+// ctxMutex is a mutex whose waiters give up when their context ends. Create it
+// with newCtxMutex.
 type ctxMutex struct {
-	once sync.Once
-	ch   chan struct{}
+	ch chan struct{}
+}
+
+func newCtxMutex() *ctxMutex {
+	return &ctxMutex{ch: make(chan struct{}, 1)}
 }
 
 func (m *ctxMutex) lock(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	m.once.Do(func() { m.ch = make(chan struct{}, 1) })
 	select {
 	case m.ch <- struct{}{}:
 		return nil
@@ -1258,4 +1262,10 @@ func (m *ctxMutex) lock(ctx context.Context) error {
 	}
 }
 
-func (m *ctxMutex) unlock() { <-m.ch }
+func (m *ctxMutex) unlock() {
+	select {
+	case <-m.ch:
+	default:
+		panic("ctx mutex: unlock of unlocked mutex")
+	}
+}

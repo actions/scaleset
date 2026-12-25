@@ -190,6 +190,7 @@ func TestGetMessageBoundsTheLongPoll(t *testing.T) {
 	})
 
 	sessionClient := &MessageSessionClient{
+		refreshMu: newCtxMutex(),
 		commonClient: newCommonClient(testSystemInfo, httpClientOption{
 			httpClient: stub,
 			retry:      RetryConfig{Max: 0},
@@ -233,6 +234,7 @@ func TestGetMessageRetriesAStalledBody(t *testing.T) {
 		})
 
 		sessionClient := &MessageSessionClient{
+			refreshMu: newCtxMutex(),
 			commonClient: newCommonClient(testSystemInfo, httpClientOption{
 				logger:     slog.New(slog.DiscardHandler),
 				httpClient: stub,
@@ -278,6 +280,7 @@ func TestGetMessageHonorsRetryAfterWhenTheBodyFails(t *testing.T) {
 		})
 
 		sessionClient := &MessageSessionClient{
+			refreshMu: newCtxMutex(),
 			commonClient: newCommonClient(testSystemInfo, httpClientOption{
 				logger:     slog.New(slog.DiscardHandler),
 				httpClient: stub,
@@ -317,6 +320,7 @@ func TestGetMessageRetriesAStuckPoll(t *testing.T) {
 		})
 
 		sessionClient := &MessageSessionClient{
+			refreshMu: newCtxMutex(),
 			commonClient: newCommonClient(testSystemInfo, httpClientOption{
 				logger:     slog.New(slog.DiscardHandler),
 				httpClient: stub,

@@ -1749,3 +1749,7 @@ func TestTokenRefreshWaitKeepsCallerDeadline(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.NoError(t, holder.Err(), "the waiter returned only after the holder ended")
 }
+
+func TestCtxMutexUnlockOfUnlockedPanics(t *testing.T) {
+	assert.PanicsWithValue(t, "ctx mutex: unlock of unlocked mutex", newCtxMutex().unlock)
+}
